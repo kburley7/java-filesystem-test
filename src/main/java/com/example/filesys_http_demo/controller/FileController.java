@@ -4,6 +4,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -14,12 +15,15 @@ import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 @RestController
-@RequestMapping("/files")
+@RequestMapping("/files/{code:\\d{7}}")
 public class FileController {
+
+    private static final String SUBDIR = "unnanet-to-excel";
+    private static final Pattern FILENAME = Pattern.compile("^\\d{7} - ProjectProperties\\.xlsx$");
 
     @Value("${app.upload-dir}")
     private String uploadDir;
@@ -28,59 +32,60 @@ public class FileController {
 
     @PostConstruct
     void init() throws IOException {
-        uploadRoot = Path.of(uploadDir).toAbsolutePath().normalize();
+        Path raw = Path.of(uploadDir);
+        if (!raw.isAbsolute()) {
+            throw new IllegalStateException(
+                    "app.upload-dir must be an absolute path, got: " + uploadDir);
+        }
+        uploadRoot = raw.normalize();
         Files.createDirectories(uploadRoot);
+        System.out.println("[FileController] upload root: " + uploadRoot);
     }
 
     @PostMapping("/upload")
-    public ResponseEntity<?> upload(@RequestParam("file") MultipartFile file,
-                                    @RequestParam(value = "overwrite", defaultValue = "false") boolean overwrite) throws IOException {
+    public ResponseEntity<?> upload(@PathVariable String code,
+                                    @RequestParam("file") MultipartFile file) throws IOException {
         String original = file.getOriginalFilename();
-        if (original == null || !original.toLowerCase().endsWith(".xlsx")) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Only .xlsx files are accepted"));
+        if (original == null || !FILENAME.matcher(original).matches()) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("error", "Filename must match '<7-digit-code> - ProjectProperties.xlsx'"));
+        }
+        if (!original.startsWith(code + " ")) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("error", "Filename code does not match URL code"));
         }
 
-        Path target = resolveSafe(original);
-        if (target == null) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Invalid filename"));
-        }
+        Path dir = codeDir(code);
+        Files.createDirectories(dir);
+        Path target = dir.resolve(original);
 
-        boolean exists = Files.exists(target);
-        if (exists && !overwrite) {
+        if (Files.exists(target)) {
             return ResponseEntity.status(HttpStatus.CONFLICT)
                     .body(Map.of("error", "File already exists", "path", target.toString()));
         }
 
         try (var in = file.getInputStream()) {
-            Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(in, target);
         }
 
         return ResponseEntity.ok(Map.of(
                 "filename", target.getFileName().toString(),
-                "path", target.toString(),
-                "overwritten", exists
+                "path", target.toString()
         ));
     }
 
     @GetMapping("/exists")
-    public ResponseEntity<?> exists(@RequestParam("filename") String filename) {
-        Path target = resolveSafe(filename);
-        if (target == null) {
-            return ResponseEntity.badRequest().body(Map.of("error", "Invalid filename"));
-        }
-        boolean exists = Files.exists(target) && Files.isRegularFile(target);
+    public ResponseEntity<?> exists(@PathVariable String code) {
+        Path target = codeDir(code).resolve(code + " - ProjectProperties.xlsx");
+        boolean exists = Files.isRegularFile(target);
         return ResponseEntity.ok(Map.of(
-                "filename", filename,
+                "code", code,
                 "exists", exists,
                 "path", target.toString()
         ));
     }
 
-    private Path resolveSafe(String filename) {
-        Path resolved = uploadRoot.resolve(filename).normalize();
-        if (!resolved.startsWith(uploadRoot)) {
-            return null;
-        }
-        return resolved;
+    private Path codeDir(String code) {
+        return uploadRoot.resolve(code).resolve(SUBDIR).normalize();
     }
 }
